@@ -105,12 +105,10 @@ CREATE TABLE document_profile (
   item_id         uuid PRIMARY KEY REFERENCES document,
   summary         text NOT NULL,
   key_terms       text[] NOT NULL DEFAULT '{}',
-  objects         text[] NOT NULL DEFAULT '{}',   -- 문서가 다루는 자산, Device 등
   model_version   text NOT NULL,
   created_at      timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX ix_profile_terms ON document_profile USING gin (key_terms);
-CREATE INDEX ix_profile_objects ON document_profile USING gin (objects);
 
 CREATE TABLE packet (
   packet_uuid        uuid PRIMARY KEY,
@@ -155,6 +153,29 @@ CREATE TABLE packet_relation (
   CHECK (source_packet_uuid <> target_packet_uuid)
 );
 CREATE INDEX ix_packet_relation_target ON packet_relation (target_packet_uuid);
+CREATE INDEX ix_packet_relation_item ON packet_relation (item_id);
+
+-- 문서 안의 트리. usage_role을 지정한 structural 관계만 상위와 하위로 읽는다.
+CREATE VIEW packet_parent AS
+SELECT r.item_id,
+       CASE n.usage_role WHEN 'source_is_parent' THEN r.target_packet_uuid ELSE r.source_packet_uuid END AS packet_uuid,
+       CASE n.usage_role WHEN 'source_is_parent' THEN r.source_packet_uuid ELSE r.target_packet_uuid END AS parent_packet_uuid
+FROM packet_relation r
+JOIN packet_relation_name n USING (category, name)
+WHERE n.usage_role IN ('source_is_parent','target_is_parent');
+
+-- 하위 Packet이 있는 절의 요약. LLM이 트리를 읽으며 볼 절을 고를 때만 쓰고, 답변에는 원문을 쓴다.
+CREATE TABLE section_summary (
+  packet_uuid     uuid PRIMARY KEY,
+  item_id         uuid NOT NULL,
+  summary         text NOT NULL,
+  source_hash     text NOT NULL,                  -- 절과 모든 하위 Packet의 현재 본문으로 만든 해시
+  model_version   text NOT NULL,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (packet_uuid, item_id) REFERENCES packet (packet_uuid, item_id)
+);
+CREATE INDEX ix_section_summary_item ON section_summary (item_id);
+CREATE INDEX ix_section_summary_hash ON section_summary (source_hash);
 
 -- 자연어 수정으로 바뀐 본문. 원문은 packet.text에 남는다.
 CREATE TABLE packet_revision (
@@ -175,7 +196,63 @@ SELECT p.packet_uuid, p.packet_id, p.item_id, p.page_no, p.seq_no, p.packet_unit
 FROM packet p
 LEFT JOIN packet_revision r ON r.packet_uuid = p.packet_uuid AND r.is_current;
 
--- 4. 지식 사이의 관계: 도서관이 찾아낸다 ---------------------------------------
+-- 4. 객체와 별칭 --------------------------------------------------------------
+-- 지식이 다루는 자산, Device, 시스템, 조직 등. 표기가 달라도 같은 대상이면 객체 하나로 모은다.
+CREATE TABLE entity (
+  entity_id          uuid PRIMARY KEY,
+  name               text NOT NULL,               -- 대표 이름
+  entity_type        text NOT NULL,               -- 종류를 미리 정하지 않는다
+  description        text,
+  definition_item_id uuid REFERENCES knowledge_item, -- 이 객체를 정의한 용어나 규칙
+  merged_into_id     uuid REFERENCES entity,      -- 합쳐졌으면 최종 객체를 바로 가리킨다. 비우면 다시 나뉜다
+  created_at         timestamptz NOT NULL DEFAULT now(),
+  CHECK (merged_into_id <> entity_id)
+);
+CREATE INDEX ix_entity_merged ON entity (merged_into_id) WHERE merged_into_id IS NOT NULL;
+
+-- 같은 별칭이 서로 다른 객체를 뜻할 수 있으므로 별칭만으로 객체를 정하지 않는다.
+CREATE TABLE entity_alias (
+  entity_id       uuid NOT NULL REFERENCES entity,
+  alias           text NOT NULL,                  -- 적힌 그대로
+  alias_key       text GENERATED ALWAYS AS (lower(regexp_replace(alias, '[\s_-]+', '', 'g'))) STORED, -- 후보를 찾을 때만 쓴다
+  source          text NOT NULL CHECK (source IN ('document','note','term','manual')),
+  first_item_id   uuid REFERENCES knowledge_item, -- 처음 나온 지식
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (entity_id, alias)
+);
+CREATE INDEX ix_alias_key ON entity_alias (alias_key);
+
+-- 지식과 객체의 연결. Packet 단위로는 뽑지 않는다. 합쳐진 뒤에도 처음 연결한 객체를 그대로 둔다.
+CREATE TABLE item_entity (
+  item_id         uuid NOT NULL REFERENCES knowledge_item,
+  entity_id       uuid NOT NULL REFERENCES entity,
+  is_main         boolean NOT NULL DEFAULT false, -- 지식의 주된 대상인지, 언급만 하는지
+  model_version   text NOT NULL,
+  PRIMARY KEY (item_id, entity_id)
+);
+CREATE INDEX ix_item_entity_entity ON item_entity (entity_id, item_id);
+
+-- 같은 대상인지 판정한 결과. 반려한 쌍도 남겨 다시 제안하지 않는다.
+CREATE TABLE entity_match (
+  entity_id_a     uuid NOT NULL REFERENCES entity,
+  entity_id_b     uuid NOT NULL REFERENCES entity,
+  confidence      numeric(4,3) NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+  reason          text NOT NULL,
+  status          text NOT NULL CHECK (status IN ('merged','candidate','rejected')),
+  model_version   text NOT NULL,
+  decided_at      timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (entity_id_a, entity_id_b),
+  CHECK (entity_id_a < entity_id_b)
+);
+CREATE INDEX ix_entity_match_b ON entity_match (entity_id_b);
+
+-- 합쳐진 객체를 최종 객체로 바꿔 보여 준다. 조회에는 이 뷰를 쓴다.
+CREATE VIEW item_entity_resolved AS
+SELECT ie.item_id, COALESCE(e.merged_into_id, e.entity_id) AS entity_id, bool_or(ie.is_main) AS is_main
+FROM item_entity ie JOIN entity e USING (entity_id)
+GROUP BY 1, 2;
+
+-- 5. 지식 사이의 관계: 도서관이 찾아낸다 ---------------------------------------
 CREATE TABLE relation_type (
   code              text PRIMARY KEY,
   name              text NOT NULL,
@@ -226,7 +303,7 @@ CREATE TABLE unresolved_reference (
   created_at      timestamptz NOT NULL DEFAULT now()
 );
 
--- 5. 유사 문서와 중복 문서 ------------------------------------------------------
+-- 6. 유사 문서와 중복 문서 ------------------------------------------------------
 -- 내용이 같고 형식만 다른 문서의 묶음. 대표 문서는 검색할 때 요청자가 볼 수 있는 것 중에서 고른다.
 CREATE TABLE document_group (
   group_id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -254,7 +331,7 @@ CREATE TABLE document_overlap (
 );
 CREATE INDEX ix_overlap_b ON document_overlap (item_id_b);
 
--- 6. Semantic taxonomy: 저장소마다 동적으로 만든다 --------------------------------
+-- 7. Semantic taxonomy: 저장소마다 동적으로 만든다 --------------------------------
 CREATE TABLE taxonomy_setting (
   repository_id   text PRIMARY KEY REFERENCES repository,
   search_mode     text NOT NULL DEFAULT 'hybrid' CHECK (search_mode IN ('hybrid','taxonomy_only')),
@@ -366,7 +443,7 @@ CREATE TABLE taxonomy_node_link (
 );
 CREATE INDEX ix_node_link_b ON taxonomy_node_link (node_id_b);
 
--- 7. 정형 테이블 -----------------------------------------------------------------
+-- 8. 정형 테이블 -----------------------------------------------------------------
 CREATE TABLE data_table (
   item_id         uuid PRIMARY KEY REFERENCES knowledge_item,
   data_kind       text NOT NULL CHECK (data_kind IN ('live','reference')), -- 계속 바뀌는 데이터, 기준 정보
@@ -404,7 +481,7 @@ CREATE TABLE reference_row (
 );
 CREATE UNIQUE INDEX ux_reference_row_current ON reference_row (item_id, row_key) WHERE valid_to IS NULL;
 
--- 8. 변화관리 -------------------------------------------------------------------
+-- 9. 변화관리 -------------------------------------------------------------------
 CREATE TABLE change_request (
   request_id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   kind            text NOT NULL CHECK (kind IN ('edit','relation_review','edit_carryover','note_check')),
@@ -439,19 +516,20 @@ CREATE TABLE change_log (
 );
 CREATE INDEX ix_change_log_entity ON change_log (entity_type, entity_id, created_at);
 
--- 9. Milvus 동기화와 검색 기록 ---------------------------------------------------
+-- 10. Milvus 동기화와 검색 기록 ---------------------------------------------------
 CREATE TABLE index_outbox (
   outbox_id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   item_id         uuid REFERENCES knowledge_item,
   packet_uuid     uuid REFERENCES packet,
   row_id          uuid REFERENCES reference_row,  -- Packet과 행이 모두 비어 있으면 항목 전체를 다시 색인
   node_id         uuid REFERENCES taxonomy_node,  -- 분류를 색인할 때만 채운다
+  entity_id       uuid REFERENCES entity,         -- 객체를 색인할 때만 채운다
   created_at      timestamptz NOT NULL DEFAULT now(),
   processed_at    timestamptz,
   attempts        integer NOT NULL DEFAULT 0,
   last_error      text,
-  CHECK ((item_id IS NULL) <> (node_id IS NULL)),
-  CHECK (node_id IS NULL OR (packet_uuid IS NULL AND row_id IS NULL)),
+  CHECK (num_nonnulls(item_id, node_id, entity_id) = 1),
+  CHECK (item_id IS NOT NULL OR (packet_uuid IS NULL AND row_id IS NULL)),
   CHECK (packet_uuid IS NULL OR row_id IS NULL)
 );
 CREATE INDEX ix_outbox_waiting ON index_outbox (outbox_id) WHERE processed_at IS NULL;
@@ -463,6 +541,7 @@ CREATE TABLE search_log (
   query                   text NOT NULL,
   connected_repository_ids text[] NOT NULL,
   widened                 boolean NOT NULL,       -- 전사 저장소까지 넓혔는지
+  feedback_ratio          numeric(4,3) NOT NULL DEFAULT 0, -- 이 검색에 적용한 평가 반영 비율
   latency_ms              integer,
   created_at              timestamptz NOT NULL DEFAULT now()
 );
@@ -474,13 +553,62 @@ CREATE TABLE search_hit (
   row_id          uuid,
   tier            smallint NOT NULL CHECK (tier IN (1,2)),
   found_by        text[] NOT NULL CHECK (cardinality(found_by) > 0 AND
-                  found_by <@ ARRAY['vector','keyword','taxonomy','relation']),
+                  found_by <@ ARRAY['vector','keyword','taxonomy','entity','relation']),
+  relevance       numeric(6,5) CHECK (relevance BETWEEN 0 AND 1), -- 평가를 반영하기 전의 관련도
   via_relation_id bigint,                         -- 관계를 따라 찾았으면 채운다
   used_in_answer  boolean NOT NULL DEFAULT false,
   PRIMARY KEY (search_id, rank)
 );
 
--- 10. 기본 값 --------------------------------------------------------------------
+-- 11. 답변 평가 ------------------------------------------------------------------
+CREATE TABLE answer_feedback (
+  feedback_id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  search_id       uuid NOT NULL REFERENCES search_log ON DELETE CASCADE,
+  rater_id        text NOT NULL,                  -- 평가한 유저
+  rating          smallint NOT NULL CHECK (rating IN (-1,1)),
+  reason          text CHECK (reason IN ('incorrect','outdated','irrelevant','missing','other')),
+  comment         text,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  updated_at      timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (search_id, rater_id),                   -- 다시 평가하면 고쳐 쓴다
+  CHECK (rating = -1 OR reason IS NULL)
+);
+
+-- 답변의 근거로 쓰인 지식에 평가를 나눠 준 결과. 한 사람은 지식 하나에 한 표만 갖는다.
+-- 검색 기록을 지워도 남는다.
+CREATE TABLE knowledge_vote (
+  vote_id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  item_id         uuid NOT NULL REFERENCES knowledge_item,
+  packet_uuid     uuid,                           -- 문서가 아닌 지식은 비운다
+  rater_id        text NOT NULL,
+  rating          smallint NOT NULL CHECK (rating IN (-1,1)),
+  share           numeric(4,3) NOT NULL CHECK (share > 0 AND share <= 1), -- 근거가 n개면 1/n
+  updated_at      timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (packet_uuid, item_id) REFERENCES packet (packet_uuid, item_id)
+);
+CREATE UNIQUE INDEX ux_vote_packet ON knowledge_vote (packet_uuid, rater_id) WHERE packet_uuid IS NOT NULL;
+CREATE UNIQUE INDEX ux_vote_item ON knowledge_vote (item_id, rater_id) WHERE packet_uuid IS NULL;
+
+-- 전체에 하나만 두는 순위 설정
+CREATE TABLE ranking_setting (
+  setting_id      smallint PRIMARY KEY DEFAULT 1 CHECK (setting_id = 1),
+  feedback_ratio  numeric(4,3) NOT NULL DEFAULT 0 CHECK (feedback_ratio BETWEEN 0 AND 0.5), -- 0이면 순위에 반영하지 않는다
+  prior_votes     numeric(6,2) NOT NULL DEFAULT 5 CHECK (prior_votes > 0),  -- 클수록 평가 몇 건으로는 덜 움직인다
+  updated_by      text NOT NULL,
+  updated_at      timestamptz NOT NULL DEFAULT now()
+);
+
+-- 평가가 없으면 0.5이고, 좋은 평가가 쌓이면 1에, 나쁜 평가가 쌓이면 0에 가까워진다.
+CREATE VIEW knowledge_weight AS
+SELECT v.item_id, v.packet_uuid,
+       COALESCE(sum(v.share) FILTER (WHERE v.rating = 1), 0) AS good,
+       COALESCE(sum(v.share) FILTER (WHERE v.rating = -1), 0) AS bad,
+       (COALESCE(sum(v.share) FILTER (WHERE v.rating = 1), 0) + s.prior_votes)
+         / (sum(v.share) + 2 * s.prior_votes) AS weight
+FROM knowledge_vote v CROSS JOIN ranking_setting s
+GROUP BY v.item_id, v.packet_uuid, s.prior_votes;
+
+-- 12. 기본 값 --------------------------------------------------------------------
 INSERT INTO item_type VALUES
   ('document','비정형 문서','repository'),
   ('note','노트','repository'),
@@ -491,4 +619,5 @@ INSERT INTO relation_type (code, name, is_directed) VALUES
   ('references','참조',true), ('governs','상위 규정과 하위 지침',true),
   ('precedes','업무의 선행',true), ('conflicts','상충',false),
   ('defines','용어나 규칙을 정의',true);
+INSERT INTO ranking_setting (updated_by) VALUES ('system');
 COMMIT;

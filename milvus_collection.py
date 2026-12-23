@@ -6,6 +6,8 @@ ALIAS = "knowledge_unit"  # 검색은 항상 별칭으로 한다. 임베딩 모�
 
 NODE_COLLECTION = "taxonomy_node_v1"
 NODE_ALIAS = "taxonomy_node"
+ENTITY_COLLECTION = "entity_v1"
+ENTITY_ALIAS = "entity"
 
 KOREAN_ANALYZER = {
     "tokenizer": {"type": "lindera", "dict_kind": "ko-dic"},
@@ -65,3 +67,18 @@ def create_node_collection(client: MilvusClient, dense_dim: int) -> None:
 
     client.create_collection(NODE_COLLECTION, schema=schema, index_params=index_params)
     client.create_alias(NODE_COLLECTION, NODE_ALIAS)
+
+
+def create_entity_collection(client: MilvusClient, dense_dim: int) -> None:
+    """객체의 이름과 설명을 담는다. 표기가 전혀 다른 같은 객체를 찾는 데 쓴다."""
+    schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
+    schema.add_field("entity_id", DataType.VARCHAR, max_length=36, is_primary=True)
+    schema.add_field("entity_type", DataType.VARCHAR, max_length=64)
+    schema.add_field("dense", DataType.FLOAT_VECTOR, dim=dense_dim)
+    schema.add_field("synced_at", DataType.INT64)
+
+    index_params = client.prepare_index_params()
+    index_params.add_index("dense", index_type="AUTOINDEX", metric_type="COSINE")
+
+    client.create_collection(ENTITY_COLLECTION, schema=schema, index_params=index_params)
+    client.create_alias(ENTITY_COLLECTION, ENTITY_ALIAS)
